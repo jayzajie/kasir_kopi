@@ -53,7 +53,7 @@ class AppDatabase {
     db = await factory.openDatabase(
       path,
       options: OpenDatabaseOptions(
-        version: 11,
+        version: 12,
         onCreate: _create,
         onUpgrade: _upgrade,
       ),
@@ -158,6 +158,21 @@ class AppDatabase {
         "ALTER TABLE sales ADD COLUMN order_type TEXT NOT NULL DEFAULT 'Dine In'",
       ).catchError((_) async => 0);
     }
+    // v12: tambah kolom product_category ke sale_items dan backfill dari products
+    if (oldVersion < 12) {
+      await database.execute(
+        "ALTER TABLE sale_items ADD COLUMN product_category TEXT NOT NULL DEFAULT ''",
+      ).catchError((_) async => 0);
+      await database.execute('''
+        UPDATE sale_items
+        SET product_category = COALESCE(
+          (SELECT p.category FROM products p WHERE p.id = sale_items.product_id LIMIT 1),
+          (SELECT p.category FROM products p WHERE LOWER(p.name) = LOWER(sale_items.product_name) LIMIT 1),
+          ''
+        )
+        WHERE product_category = ''
+      ''').catchError((_) async => 0);
+    }
   }
 
   Future<void> close() => db.close();
@@ -193,6 +208,7 @@ class AppDatabase {
       sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
       product_id INTEGER,
       product_name TEXT NOT NULL,
+      product_category TEXT NOT NULL DEFAULT '',
       quantity INTEGER NOT NULL,
       unit_price INTEGER NOT NULL,
       extra INTEGER NOT NULL DEFAULT 0,
@@ -301,6 +317,7 @@ class AppDatabase {
           'sale_id': saleId,
           'product_id': item.product.id,
           'product_name': item.product.name,
+          'product_category': item.product.category,
           'quantity': item.qty,
           'unit_price': item.product.price,
           'extra': item.extra,
@@ -439,6 +456,12 @@ class AppDatabase {
         s.status,
         s.created_at,
         si.product_name,
+        COALESCE(
+          NULLIF(si.product_category, ''),
+          (SELECT p.category FROM products p WHERE p.id = si.product_id LIMIT 1),
+          (SELECT p.category FROM products p WHERE LOWER(p.name) = LOWER(si.product_name) LIMIT 1),
+          'Kopi'
+        ) AS product_category,
         si.quantity,
         si.unit_price,
         si.extra,

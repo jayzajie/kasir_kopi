@@ -217,9 +217,9 @@ class PosShellState extends State<PosShell> {
         p.category == 'Non Kopi' ||
         (p.category == 'Makanan' && p.addons.isNotEmpty);
     final item = needsCustomization
-        ? await Navigator.push<CartItem>(
-            context,
-            MaterialPageRoute(builder: (_) => CustomizePage(p)),
+        ? await showDialog<CartItem>(
+            context: context,
+            builder: (_) => CustomizeDialog(p),
           )
         : CartItem(p);
     if (item != null) setState(() => controller.add(item));
@@ -1213,14 +1213,14 @@ class Qty extends StatelessWidget {
   );
 }
 
-class CustomizePage extends StatefulWidget {
-  const CustomizePage(this.product, {super.key});
+class CustomizeDialog extends StatefulWidget {
+  const CustomizeDialog(this.product, {super.key});
   final Product product;
   @override
-  State<CustomizePage> createState() => _CustomizePageState();
+  State<CustomizeDialog> createState() => _CustomizeDialogState();
 }
 
-class _CustomizePageState extends State<CustomizePage> {
+class _CustomizeDialogState extends State<CustomizeDialog> {
   int qty = 1;
   late String ice, sugar;
   late final List<int> addonQuantities;
@@ -1247,6 +1247,26 @@ class _CustomizePageState extends State<CustomizePage> {
       .map((entry) => '${addonQuantities[entry.$1]} ${entry.$2.name}')
       .join(', ');
 
+  void _submit() {
+    final optionParts = <String>[];
+    if (isDrink) {
+      optionParts.addAll([ice, sugar]);
+    }
+    if (selectedAddons.isNotEmpty) {
+      optionParts.add(selectedAddons);
+    }
+    Navigator.pop(
+      context,
+      CartItem(
+        widget.product,
+        qty: qty,
+        extra: extra,
+        note: note.text,
+        options: optionParts.join(', '),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     note.dispose();
@@ -1255,41 +1275,179 @@ class _CustomizePageState extends State<CustomizePage> {
 
   @override
   Widget build(BuildContext context) {
-    final wide = MediaQuery.sizeOf(context).width >= 780;
-    final productCard = Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Row(
+    final screen = MediaQuery.sizeOf(context);
+    final totalPrice = (widget.product.price + extra) * qty;
+
+    return Dialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      clipBehavior: Clip.antiAlias,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: 460,
+          maxHeight: screen.height * 0.85,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            SizedBox(
-              width: 120,
-              height: 150,
-              child: ProductImage(widget.product, width: 120, height: 150),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+            // Header produk + tombol tutup
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 16, 10, 12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  Text(
-                    widget.product.name,
-                    style: const TextStyle(
-                      fontSize: 23,
-                      fontWeight: FontWeight.bold,
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: SizedBox(
+                      width: 60,
+                      height: 60,
+                      child: ProductImage(widget.product, width: 60, height: 60),
                     ),
                   ),
-                  Text(
-                    widget.product.category,
-                    style: TextStyle(color: Colors.grey.shade600),
-                  ),
-                  Text(
-                    rp(widget.product.price),
-                    style: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.product.name,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '${widget.product.category} • ${rp(widget.product.price)}',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: Colors.grey.shade700,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                   Qty(qty, (v) => setState(() => qty = v)),
+                  IconButton(
+                    tooltip: 'Tutup',
+                    onPressed: () => Navigator.pop(context),
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+
+            // Isi opsi custom (scrollable jika banyak add-on)
+            Flexible(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (isDrink) ...[
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: _CompactOptionGroup(
+                              title: 'Es',
+                              items: const ['Normal Ice', 'Less Ice'],
+                              value: ice,
+                              onChanged: (v) => setState(() => ice = v),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: _CompactOptionGroup(
+                              title: 'Gula',
+                              items: const ['Normal Sugar', 'Less Sugar'],
+                              value: sugar,
+                              onChanged: (v) => setState(() => sugar = v),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                    if (widget.product.addons.isNotEmpty) ...[
+                      const Text(
+                        'Pilihan Add-on (Opsional)',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      ...widget.product.addons.indexed.map(
+                        (entry) => Card(
+                          margin: const EdgeInsets.only(bottom: 6),
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 2,
+                            ),
+                            title: Text(
+                              entry.$2.name,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: Text('+ ${rp(entry.$2.price)}'),
+                            trailing: Qty(
+                              addonQuantities[entry.$1],
+                              (value) => setState(
+                                () => addonQuantities[entry.$1] = value,
+                              ),
+                              zero: true,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                    ],
+                    TextField(
+                      controller: note,
+                      maxLength: 100,
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (_) => _submit(),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        counterText: '',
+                        labelText: 'Catatan Pesanan (Opsional)',
+                        hintText: isDrink
+                            ? 'Contoh: Tanpa es / pisah gula'
+                            : 'Contoh: Jangan terlalu pedas, saus dipisah',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            const Divider(height: 1),
+            // Footer tombol aksi
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 12, 18, 14),
+              child: Row(
+                children: [
+                  OutlinedButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('Batal'),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: _submit,
+                      icon: const Icon(Icons.shopping_cart_outlined),
+                      label: Text('Tambah • ${rp(totalPrice)}'),
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -1297,117 +1455,53 @@ class _CustomizePageState extends State<CustomizePage> {
         ),
       ),
     );
+  }
+}
 
-    final mainOptions = isDrink
-        ? [
-            Options(
-              'Es',
-              ['Normal Ice', 'Less Ice'],
-              ice,
-              (value) => setState(() => ice = value),
-            ),
-            Options(
-              'Gula',
-              ['Normal Sugar', 'Less Sugar'],
-              sugar,
-              (value) => setState(() => sugar = value),
-            ),
-          ]
-        : const <Widget>[];
+class _CompactOptionGroup extends StatelessWidget {
+  const _CompactOptionGroup({
+    required this.title,
+    required this.items,
+    required this.value,
+    required this.onChanged,
+  });
 
-    final addonsAndSubmit = [
-      if (widget.product.addons.isNotEmpty)
-        const Padding(
-          padding: EdgeInsets.symmetric(vertical: 6),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              'Pilihan Add-on (Opsional)',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-          ),
-        ),
-      ...widget.product.addons.indexed.map(
-        (entry) => Card(
-          child: ListTile(
-            title: Text(entry.$2.name),
-            subtitle: Text('+ ${rp(entry.$2.price)}'),
-            trailing: Qty(
-              addonQuantities[entry.$1],
-              (value) => setState(() => addonQuantities[entry.$1] = value),
-              zero: true,
-            ),
-          ),
-        ),
-      ),
-      const SizedBox(height: 6),
-      TextField(
-        controller: note,
-        maxLength: 100,
-        decoration: InputDecoration(
-          labelText: 'Catatan Pesanan (Opsional)',
-          hintText: isDrink
-              ? 'Contoh: Less ice'
-              : 'Contoh: Jangan terlalu pedas, saus dipisah',
-        ),
-      ),
-      const SizedBox(height: 8),
-      SizedBox(
-        width: double.infinity,
-        child: FilledButton.icon(
-          onPressed: () {
-            final optionParts = <String>[];
-            if (isDrink) {
-              optionParts.addAll([ice, sugar]);
-            }
-            if (selectedAddons.isNotEmpty) {
-              optionParts.add(selectedAddons);
-            }
-            Navigator.pop(
-              context,
-              CartItem(
-                widget.product,
-                qty: qty,
-                extra: extra,
-                note: note.text,
-                options: optionParts.join(', '),
-              ),
-            );
-          },
-          icon: const Icon(Icons.shopping_cart_outlined),
-          label: Text(
-            'Tambah ke Keranjang • ${rp((widget.product.price + extra) * qty)}',
-          ),
-        ),
-      ),
-    ];
+  final String title, value;
+  final List<String> items;
+  final ValueChanged<String> onChanged;
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(isDrink ? 'Custom Minuman' : 'Custom Menu'),
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: Theme.of(context).cardColor,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.brown.withValues(alpha: 0.14)),
       ),
-      body: ResponsiveCenter(
-        maxWidth: wide ? 1020 : 680,
-        child: ListView(
-          padding: EdgeInsets.all(wide ? 18 : 14),
-          children: [
-            productCard,
-            const SizedBox(height: 8),
-            if (wide && mainOptions.isNotEmpty)
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(child: Column(children: mainOptions)),
-                  const SizedBox(width: 14),
-                  Expanded(child: Column(children: addonsAndSubmit)),
-                ],
-              )
-            else ...[
-              ...mainOptions,
-              ...addonsAndSubmit,
-            ],
-          ],
-        ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: items
+                .map(
+                  (e) => ChoiceChip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text(e, style: const TextStyle(fontSize: 12)),
+                    selected: value == e,
+                    onSelected: (_) => onChanged(e),
+                  ),
+                )
+                .toList(),
+          ),
+        ],
       ),
     );
   }
@@ -3802,9 +3896,21 @@ class _ExportPageState extends State<ExportPage> {
                       style: TextStyle(fontWeight: FontWeight.bold),
                     ),
                     const SizedBox(height: 8),
-                    const Text('• Sheet 1 — Ringkasan transaksi'),
-                    const Text('• Sheet 2 — Detail item per transaksi'),
-                    const Text('• Sheet 3 — Rekap omzet per hari'),
+                    const Text(
+                      '• Sheet 1 (Gabungan) — Ringkasan omzet Minuman + Makanan (Rp)',
+                    ),
+                    const Text(
+                      '• Sheet 2 (Minuman) — Khusus penjualan & omzet Minuman (Rp)',
+                    ),
+                    const Text(
+                      '• Sheet 3 (Makanan) — Khusus penjualan & omzet Makanan (Rp)',
+                    ),
+                    const Text(
+                      '• Sheet 4 (Detail Gabungan) — Semua item Minuman & Makanan',
+                    ),
+                    const Text(
+                      '• Sheet 5 (Rekap Harian) — Rekap harian Minuman, Makanan & Total',
+                    ),
                     const SizedBox(height: 16),
                     SizedBox(
                       width: double.infinity,

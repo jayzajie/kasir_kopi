@@ -117,7 +117,9 @@ void main() {
     await controller.load();
 
     await controller.addProduct(Product('Espresso', 18000, 'Kopi'));
-    controller.add(CartItem(controller.products.first));
+    await controller.addProduct(Product('Croissant', 22000, 'Makanan'));
+    controller.add(CartItem(controller.products.firstWhere((p) => p.name == 'Espresso')));
+    controller.add(CartItem(controller.products.firstWhere((p) => p.name == 'Croissant')));
     await controller.finishPayment('QRIS');
 
     final now = DateTime.now();
@@ -125,7 +127,10 @@ void main() {
       from: DateTime(now.year, now.month, now.day),
       to: DateTime(now.year, now.month, now.day),
     );
-    expect(rows, isNotEmpty);
-    expect(rows.first['product_name'], 'Espresso');
+    expect(rows.length, 2);
+    expect(rows[0]['product_name'], 'Espresso');
+    expect(rows[0]['product_category'], 'Kopi');
+    expect(rows[1]['product_name'], 'Croissant');
+    expect(rows[1]['product_category'], 'Makanan');
   });
 }
