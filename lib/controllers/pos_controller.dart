@@ -132,7 +132,7 @@ class PosController {
         : customerName.trim();
     receiptOrderType = orderType;
     transactionTime = DateTime.now();
-    receiptDailyNumber = await database.nextDailyNumber();
+    receiptDailyNumber = await database.nextDailyNumber(now: transactionTime);
     final timestamp = [
       transactionTime.day,
       transactionTime.month,
@@ -158,6 +158,18 @@ class PosController {
     cart.clear();
     customerName = '';
     orderType = 'Dine In';
+  }
+
+  Future<void> reloadAfterRestore() async {
+    cart.clear();
+    receipt.clear();
+    customerName = '';
+    receiptCustomerName = 'Pelanggan';
+    orderType = 'Dine In';
+    receiptOrderType = 'Dine In';
+    receiptDailyNumber = 0;
+    transactionNumber = '';
+    await load();
   }
 
   Future<void> resetDatabase() async {

@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_selector/file_selector.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:printing/printing.dart';
+import 'package:share_plus/share_plus.dart';
 
 import 'controllers/pos_controller.dart';
 import 'core/currency.dart';
@@ -50,6 +53,7 @@ Future<void> main() async {
     final database = AppDatabase();
     await database.initialize();
     await ReceiptSettings.load(database);
+    await PrinterManager.instance.loadSavedAndroidPrinter(database);
     await DanaWebhookService.instance.startServer();
     runApp(KopiKitaApp(database: database));
   } catch (error, stack) {
@@ -181,6 +185,8 @@ class PosShellState extends State<PosShell> {
   bool loading = true;
   String? loadError;
   final printer = const ReceiptPrinter();
+  Timer? _businessDayTimer;
+  DateTime _lastBusinessDayStartUtc = AppDatabase.businessDayStartUtc();
   List<Product> get products => controller.products;
   List<CartItem> get cart => controller.cart;
   List<OrderRecord> get orders => controller.orders;
@@ -209,6 +215,25 @@ class PosShellState extends State<PosShell> {
             });
           }
         });
+    _businessDayTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => _checkBusinessDayReset(),
+    );
+  }
+
+  Future<void> _checkBusinessDayReset() async {
+    final currentStart = AppDatabase.businessDayStartUtc();
+    if (currentStart != _lastBusinessDayStartUtc) {
+      _lastBusinessDayStartUtc = currentStart;
+      await controller.refreshData();
+      if (mounted) setState(() {});
+    }
+  }
+
+  @override
+  void dispose() {
+    _businessDayTimer?.cancel();
+    super.dispose();
   }
 
   Future<void> add(Product p) async {
@@ -307,6 +332,9 @@ class PosShellState extends State<PosShell> {
           context,
           MaterialPageRoute(builder: (_) => ReportsPage(controller)),
         ),
+        onDataChanged: () {
+          if (mounted) setState(() {});
+        },
       ),
     ];
 
@@ -2713,9 +2741,10 @@ class _ProductDialogState extends State<_ProductDialog> {
 }
 
 class More extends StatefulWidget {
-  const More(this.controller, this.reports, {super.key});
+  const More(this.controller, this.reports, {super.key, this.onDataChanged});
   final PosController controller;
   final VoidCallback reports;
+  final VoidCallback? onDataChanged;
   @override
   State<More> createState() => _MoreState();
 }
@@ -2880,7 +2909,9 @@ class _MoreState extends State<More> {
                   ),
                   leading: const Icon(Icons.history),
                   title: const Text('Riwayat Transaksi'),
-                  subtitle: const Text('Semua transaksi dan detail item'),
+                  subtitle: const Text(
+                    'Transaksi hari ini (reset 00:00 / 01:00 WITA)',
+                  ),
                   trailing: const Icon(Icons.chevron_right),
                 ),
                 ListTile(
@@ -2893,7 +2924,7 @@ class _MoreState extends State<More> {
                   leading: const Icon(Icons.table_chart_outlined),
                   title: const Text('Export Excel'),
                   subtitle: const Text(
-                    'Rekap transaksi per minggu, bulan, atau rentang bulan',
+                    'Rekap transaksi per hari, minggu, bulan, atau rentang bulan',
                   ),
                   trailing: const Icon(Icons.chevron_right),
                 ),
@@ -2955,6 +2986,31 @@ class _MoreState extends State<More> {
               title: const Text('Integrasi QRIS DANA (Webhook)'),
               subtitle: const Text(
                 'Status server lokal, tes notifikasi & panduan MacroDroid',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+          child: Card(
+            child: ListTile(
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => DatabaseBackupPage(
+                    widget.controller,
+                    onRestored: () {
+                      setState(() {});
+                      widget.onDataChanged?.call();
+                    },
+                  ),
+                ),
+              ),
+              leading: const Icon(Icons.backup_outlined),
+              title: const Text('Backup & Restore Database'),
+              subtitle: const Text(
+                'Simpan atau pulihkan data menu, transaksi, & pengaturan',
               ),
               trailing: const Icon(Icons.chevron_right),
             ),
@@ -3034,6 +3090,34 @@ class _PrinterSettingsPageState extends State<PrinterSettingsPage> {
   }
 
   Future<void> pair(String connection) async {
+    if (!kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.android &&
+        connection == 'usb') {
+      await refresh();
+      final usbPrinter = printers
+          .where((p) => p.url.startsWith('usb://'))
+          .firstOrNull;
+      if (usbPrinter != null) {
+        await manager.selectPrinter(usbPrinter, database: widget.database);
+        await refresh();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Printer USB "${usbPrinter.name}" terdeteksi dan dipilih.'),
+            ),
+          );
+        }
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Belum ada printer USB OTG terdeteksi. Pastikan kabel USB printer terpasang via dongle OTG dan printer menyala.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
     try {
       await manager.openPairing(connection);
     } on PlatformException catch (e) {
@@ -3156,7 +3240,19 @@ class _PrinterSettingsPageState extends State<PrinterSettingsPage> {
               return Card(
                 child: ListTile(
                   onTap: printer.isAvailable
-                      ? () => setState(() => manager.selectedPrinter = printer)
+                      ? () async {
+                          await manager.selectPrinter(
+                            printer,
+                            database: widget.database,
+                          );
+                          if (mounted) {
+                            if (printer.url.startsWith('usb://')) {
+                              await refresh();
+                            } else {
+                              setState(() {});
+                            }
+                          }
+                        }
                       : null,
                   leading: Icon(
                     selected ? Icons.check_circle : Icons.print_outlined,
@@ -3421,142 +3517,233 @@ String _fmtDate(DateTime dt) =>
     '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year} '
     '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
 
-class TransactionHistoryPage extends StatelessWidget {
+class TransactionHistoryPage extends StatefulWidget {
   const TransactionHistoryPage(this.controller, {super.key});
   final PosController controller;
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Riwayat Transaksi')),
-    body: controller.orders.isEmpty
-        ? const Center(child: Text('Belum ada transaksi.'))
-        : ResponsiveCenter(
-            maxWidth: 860,
-            child: ListView(
-              padding: const EdgeInsets.all(14),
-              children: controller.orders
-                  .map(
-                    (sale) => Card(
-                      child: ExpansionTile(
-                        title: Text(sale.number),
-                        subtitle: Text(
-                          '${sale.customer} • ${sale.paymentMethod}\n${_fmtDate(sale.createdAt)}',
-                        ),
-                        leading: sale.dailyNumber > 0
-                            ? CircleAvatar(
-                                backgroundColor: brown,
-                                foregroundColor: Colors.white,
-                                child: Text(
-                                  '#${sale.dailyNumber}',
-                                  style: const TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              )
-                            : null,
-                        trailing: Text(
-                          rp(sale.total),
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                        children: [
-                          FutureBuilder<List<SaleLine>>(
-                            future: controller.saleItems(sale.id),
-                            builder: (_, snapshot) {
-                              if (!snapshot.hasData) {
-                                return const Padding(
-                                  padding: EdgeInsets.all(12),
-                                  child: CircularProgressIndicator(),
-                                );
-                              }
-                              final lines = snapshot.data!;
-                              final items = lines
-                                  .map(
-                                    (line) => CartItem(
-                                      Product(
-                                        line.productName,
-                                        line.unitPrice,
-                                        '',
-                                      ),
-                                      qty: line.quantity,
-                                      extra: line.extra,
-                                      options: line.options,
-                                      note: line.note,
-                                    ),
-                                  )
-                                  .toList();
-                              return Column(
-                                children: [
-                                  ...lines.map(
-                                    (line) => ListTile(
-                                      dense: true,
-                                      title: Text(
-                                        '${line.quantity}× ${line.productName}',
-                                      ),
-                                      subtitle: line.options.isEmpty
-                                          ? null
-                                          : Text(line.options),
-                                      trailing: Text(rp(line.total)),
-                                    ),
-                                  ),
-                                  Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                      16,
-                                      0,
-                                      16,
-                                      12,
-                                    ),
-                                    child: SizedBox(
-                                      width: double.infinity,
-                                      child: FilledButton.icon(
-                                        onPressed: () async {
-                                          try {
-                                            await const ReceiptPrinter().print(
-                                              transactionNumber: sale.number,
-                                              paymentMethod: sale.paymentMethod,
-                                              customerName: sale.customer,
-                                              transactionTime: sale.createdAt,
-                                              items: items,
-                                              orderNumber: sale.dailyNumber,
-                                            );
-                                          } catch (error) {
-                                            if (context.mounted) {
-                                              ScaffoldMessenger.of(
-                                                context,
-                                              ).showSnackBar(
-                                                SnackBar(
-                                                  content: Text(
-                                                    'Gagal mencetak: $error',
-                                                  ),
-                                                ),
-                                              );
-                                            }
-                                          }
-                                        },
-                                        icon: const Icon(Icons.print_outlined),
-                                        label: const Text('Cetak Ulang'),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              );
-                            },
-                          ),
-                        ],
+  State<TransactionHistoryPage> createState() => _TransactionHistoryPageState();
+}
+
+class _TransactionHistoryPageState extends State<TransactionHistoryPage> {
+  Timer? _resetTimer;
+  DateTime _activeStartUtc = AppDatabase.businessDayStartUtc();
+  bool _refreshing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+    _resetTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      final currentStart = AppDatabase.businessDayStartUtc();
+      if (currentStart != _activeStartUtc) {
+        _activeStartUtc = currentStart;
+        _refresh();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _resetTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    if (_refreshing) return;
+    setState(() => _refreshing = true);
+    try {
+      _activeStartUtc = AppDatabase.businessDayStartUtc();
+      await widget.controller.refreshData();
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final startWita = AppDatabase.businessDayStartWita();
+    final startLabel = '${_fmtDate(startWita)} WITA';
+    final orders = widget.controller.orders;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Riwayat Transaksi'),
+        actions: [
+          IconButton(
+            onPressed: _refreshing ? null : _refresh,
+            tooltip: 'Muat ulang riwayat',
+            icon: _refreshing
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      body: ResponsiveCenter(
+        maxWidth: 860,
+        child: ListView(
+          padding: const EdgeInsets.all(14),
+          children: [
+            Card(
+              color: const Color(0xFFF5ECE4),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.schedule, size: 18, color: brown),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'Reset otomatis: Sen–Jum 00:00 WITA • Sab–Min 01:00 WITA\nAktif sejak: $startLabel',
+                        style: const TextStyle(fontSize: 12, color: brown),
                       ),
                     ),
-                  )
-                  .toList(),
+                  ],
+                ),
+              ),
             ),
-          ),
-  );
+            const SizedBox(height: 8),
+            if (orders.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 48, horizontal: 16),
+                child: Center(
+                  child: Text(
+                    'Belum ada transaksi untuk hari ini.',
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              )
+            else
+              ...orders.map(
+                (sale) => Card(
+                  child: ExpansionTile(
+                    title: Text(sale.number),
+                    subtitle: Text(
+                      '${sale.customer} • ${sale.paymentMethod}\n${_fmtDate(sale.createdAt)}',
+                    ),
+                    leading: sale.dailyNumber > 0
+                        ? CircleAvatar(
+                            backgroundColor: brown,
+                            foregroundColor: Colors.white,
+                            child: Text(
+                              '#${sale.dailyNumber}',
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          )
+                        : null,
+                    trailing: Text(
+                      rp(sale.total),
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    children: [
+                      FutureBuilder<List<SaleLine>>(
+                        future: widget.controller.saleItems(sale.id),
+                        builder: (_, snapshot) {
+                          if (!snapshot.hasData) {
+                            return const Padding(
+                              padding: EdgeInsets.all(12),
+                              child: CircularProgressIndicator(),
+                            );
+                          }
+                          final lines = snapshot.data!;
+                          final items = lines
+                              .map(
+                                (line) => CartItem(
+                                  Product(
+                                    line.productName,
+                                    line.unitPrice,
+                                    '',
+                                  ),
+                                  qty: line.quantity,
+                                  extra: line.extra,
+                                  options: line.options,
+                                  note: line.note,
+                                ),
+                              )
+                              .toList();
+                          return Column(
+                            children: [
+                              ...lines.map(
+                                (line) => ListTile(
+                                  dense: true,
+                                  title: Text(
+                                    '${line.quantity}× ${line.productName}',
+                                  ),
+                                  subtitle: line.options.isEmpty
+                                      ? null
+                                      : Text(line.options),
+                                  trailing: Text(rp(line.total)),
+                                ),
+                              ),
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  16,
+                                  0,
+                                  16,
+                                  12,
+                                ),
+                                child: SizedBox(
+                                  width: double.infinity,
+                                  child: FilledButton.icon(
+                                    onPressed: () async {
+                                      try {
+                                        await const ReceiptPrinter().print(
+                                          transactionNumber: sale.number,
+                                          paymentMethod: sale.paymentMethod,
+                                          customerName: sale.customer,
+                                          transactionTime: sale.createdAt,
+                                          items: items,
+                                          orderNumber: sale.dailyNumber,
+                                        );
+                                      } catch (error) {
+                                        if (context.mounted) {
+                                          ScaffoldMessenger.of(
+                                            context,
+                                          ).showSnackBar(
+                                            SnackBar(
+                                              content: Text(
+                                                'Gagal mencetak: $error',
+                                              ),
+                                            ),
+                                          );
+                                        }
+                                      }
+                                    },
+                                    icon: const Icon(Icons.print_outlined),
+                                    label: const Text('Cetak Ulang'),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Export Excel
 // ─────────────────────────────────────────────────────────────────────────────
 
-enum _ExportMode { weekly, monthly, monthRange }
+enum _ExportMode { daily, weekly, monthly, monthRange }
 
 class ExportPage extends StatefulWidget {
   const ExportPage(this.controller, {super.key});
@@ -3567,8 +3754,11 @@ class ExportPage extends StatefulWidget {
 }
 
 class _ExportPageState extends State<ExportPage> {
-  _ExportMode _mode = _ExportMode.monthly;
+  _ExportMode _mode = _ExportMode.daily;
   bool _exporting = false;
+
+  // Filter: per hari
+  late DateTime _selectedDay;
 
   // Filter: per bulan
   int _selectedYear = DateTime.now().year;
@@ -3588,12 +3778,39 @@ class _ExportPageState extends State<ExportPage> {
     'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember',
   ];
 
+  static const _weekdays = [
+    'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu',
+  ];
+
   @override
   void initState() {
     super.initState();
     final now = DateTime.now();
+    _selectedDay = DateTime(now.year, now.month, now.day);
     final diff = now.weekday - 1; // Monday=1
     _weekStart = DateTime(now.year, now.month, now.day - diff);
+  }
+
+  Future<void> _pickDay() async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _selectedDay,
+      firstDate: DateTime(now.year - 5, 1, 1),
+      lastDate: DateTime(now.year + 1, 12, 31),
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        _selectedDay = DateTime(picked.year, picked.month, picked.day);
+      });
+    }
+  }
+
+  bool get _isSelectedToday {
+    final now = DateTime.now();
+    return _selectedDay.year == now.year &&
+        _selectedDay.month == now.month &&
+        _selectedDay.day == now.day;
   }
 
   Future<void> _doExport() async {
@@ -3602,7 +3819,11 @@ class _ExportPageState extends State<ExportPage> {
       late DateTime from, to;
       late String label;
 
-      if (_mode == _ExportMode.monthly) {
+      if (_mode == _ExportMode.daily) {
+        from = DateTime(_selectedDay.year, _selectedDay.month, _selectedDay.day);
+        to = from;
+        label = 'Harian ${_fmtShort(from)}';
+      } else if (_mode == _ExportMode.monthly) {
         from = DateTime(_selectedYear, _selectedMonth, 1);
         to = DateTime(_selectedYear, _selectedMonth + 1, 0);
         label = '${_months[_selectedMonth - 1]} $_selectedYear';
@@ -3652,6 +3873,19 @@ class _ExportPageState extends State<ExportPage> {
   String _fmtShort(DateTime d) =>
       '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
 
+  String _fmtDayLabel(DateTime d) =>
+      '${_weekdays[d.weekday - 1]}, ${_fmtShort(d)}';
+
+  Widget _modeChip(_ExportMode mode, String label, IconData icon) {
+    final selected = _mode == mode;
+    return ChoiceChip(
+      selected: selected,
+      avatar: Icon(icon, size: 18, color: selected ? brown : null),
+      label: Text(label),
+      onSelected: (_) => setState(() => _mode = mode),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -3675,33 +3909,168 @@ class _ExportPageState extends State<ExportPage> {
                       ),
                     ),
                     const SizedBox(height: 12),
-                    SegmentedButton<_ExportMode>(
-                      segments: const [
-                        ButtonSegment(
-                          value: _ExportMode.weekly,
-                          label: Text('Mingguan'),
-                          icon: Icon(Icons.view_week_outlined),
-                        ),
-                        ButtonSegment(
-                          value: _ExportMode.monthly,
-                          label: Text('Bulanan'),
-                          icon: Icon(Icons.calendar_month_outlined),
-                        ),
-                        ButtonSegment(
-                          value: _ExportMode.monthRange,
-                          label: Text('Rentang'),
-                          icon: Icon(Icons.date_range_outlined),
-                        ),
-                      ],
-                      selected: {_mode},
-                      onSelectionChanged: (v) =>
-                          setState(() => _mode = v.first),
+                    LayoutBuilder(
+                      builder: (context, constraints) {
+                        if (constraints.maxWidth >= 520) {
+                          return SegmentedButton<_ExportMode>(
+                            segments: const [
+                              ButtonSegment(
+                                value: _ExportMode.daily,
+                                label: Text('Harian'),
+                                icon: Icon(Icons.today_outlined),
+                              ),
+                              ButtonSegment(
+                                value: _ExportMode.weekly,
+                                label: Text('Mingguan'),
+                                icon: Icon(Icons.view_week_outlined),
+                              ),
+                              ButtonSegment(
+                                value: _ExportMode.monthly,
+                                label: Text('Bulanan'),
+                                icon: Icon(Icons.calendar_month_outlined),
+                              ),
+                              ButtonSegment(
+                                value: _ExportMode.monthRange,
+                                label: Text('Rentang'),
+                                icon: Icon(Icons.date_range_outlined),
+                              ),
+                            ],
+                            selected: {_mode},
+                            onSelectionChanged: (v) =>
+                                setState(() => _mode = v.first),
+                          );
+                        }
+                        return Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            _modeChip(
+                              _ExportMode.daily,
+                              'Harian',
+                              Icons.today_outlined,
+                            ),
+                            _modeChip(
+                              _ExportMode.weekly,
+                              'Mingguan',
+                              Icons.view_week_outlined,
+                            ),
+                            _modeChip(
+                              _ExportMode.monthly,
+                              'Bulanan',
+                              Icons.calendar_month_outlined,
+                            ),
+                            _modeChip(
+                              _ExportMode.monthRange,
+                              'Rentang',
+                              Icons.date_range_outlined,
+                            ),
+                          ],
+                        );
+                      },
                     ),
                   ],
                 ),
               ),
             ),
             const SizedBox(height: 8),
+
+            // ── Filter: Per Hari ───────────────────────────────────────────────
+            if (_mode == _ExportMode.daily)
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              'Pilih Tanggal',
+                              style: TextStyle(fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                          if (!_isSelectedToday)
+                            TextButton(
+                              onPressed: () {
+                                final now = DateTime.now();
+                                setState(() {
+                                  _selectedDay = DateTime(
+                                    now.year,
+                                    now.month,
+                                    now.day,
+                                  );
+                                });
+                              },
+                              child: const Text('Hari Ini'),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          IconButton.outlined(
+                            onPressed: () => setState(
+                              () => _selectedDay = DateTime(
+                                _selectedDay.year,
+                                _selectedDay.month,
+                                _selectedDay.day - 1,
+                              ),
+                            ),
+                            icon: const Icon(Icons.chevron_left),
+                            tooltip: 'Hari sebelumnya',
+                          ),
+                          Expanded(
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(10),
+                              onTap: _pickDay,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 8,
+                                  horizontal: 6,
+                                ),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    const Icon(
+                                      Icons.calendar_today_outlined,
+                                      size: 16,
+                                      color: brown,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Flexible(
+                                      child: Text(
+                                        _fmtDayLabel(_selectedDay),
+                                        style: const TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                        textAlign: TextAlign.center,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          IconButton.outlined(
+                            onPressed: () => setState(
+                              () => _selectedDay = DateTime(
+                                _selectedDay.year,
+                                _selectedDay.month,
+                                _selectedDay.day + 1,
+                              ),
+                            ),
+                            icon: const Icon(Icons.chevron_right),
+                            tooltip: 'Hari berikutnya',
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
 
             // ── Filter: Per Minggu ─────────────────────────────────────────────
             if (_mode == _ExportMode.weekly)
@@ -3958,6 +4327,330 @@ class _YearPicker extends StatelessWidget {
         (i) => DropdownMenuItem(value: now - i, child: Text('${now - i}')),
       ),
       onChanged: (v) => onChanged(v!),
+    );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Backup & Restore Database
+// ─────────────────────────────────────────────────────────────────────────────
+
+class DatabaseBackupPage extends StatefulWidget {
+  const DatabaseBackupPage(
+    this.controller, {
+    super.key,
+    required this.onRestored,
+  });
+
+  final PosController controller;
+  final VoidCallback onRestored;
+
+  @override
+  State<DatabaseBackupPage> createState() => _DatabaseBackupPageState();
+}
+
+class _DatabaseBackupPageState extends State<DatabaseBackupPage> {
+  bool _busy = false;
+  String? _statusMessage;
+  bool _isError = false;
+
+  String _backupFileName() {
+    final now = DateTime.now();
+    String p2(int n) => n.toString().padLeft(2, '0');
+    return 'karsa_co_backup_${now.year}-${p2(now.month)}-${p2(now.day)}_${p2(now.hour)}${p2(now.minute)}.db';
+  }
+
+  Future<void> _backup() async {
+    setState(() {
+      _busy = true;
+      _statusMessage = null;
+      _isError = false;
+    });
+    try {
+      final bytes = await widget.controller.database.exportDatabaseBytes();
+      final fileName = _backupFileName();
+
+      if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+        final location = await getSaveLocation(
+          suggestedName: fileName,
+          acceptedTypeGroups: const [
+            XTypeGroup(label: 'Database SQLite', extensions: ['db']),
+          ],
+        );
+        if (location == null) return;
+        await File(location.path).writeAsBytes(bytes, flush: true);
+        if (mounted) {
+          setState(() {
+            _statusMessage = 'Backup berhasil disimpan di:\n${location.path}';
+            _isError = false;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Backup tersimpan di ${location.path}')),
+          );
+        }
+      } else {
+        final dir = await getTemporaryDirectory();
+        final file = File('${dir.path}/$fileName');
+        await file.writeAsBytes(bytes, flush: true);
+        await Share.shareXFiles(
+          [
+            XFile(
+              file.path,
+              mimeType: 'application/octet-stream',
+            ),
+          ],
+          subject: 'Backup Database Kopi Kita POS — $fileName',
+        );
+        if (mounted) {
+          setState(() {
+            _statusMessage = 'File backup siap disimpan/dibagikan: $fileName';
+            _isError = false;
+          });
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _statusMessage = 'Gagal membuat backup: $e';
+          _isError = true;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Gagal membuat backup: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _restore() async {
+    setState(() {
+      _busy = true;
+      _statusMessage = null;
+      _isError = false;
+    });
+    try {
+      final selected = await openFile(
+        acceptedTypeGroups: const [
+          XTypeGroup(label: 'Database SQLite', extensions: ['db']),
+          XTypeGroup(label: 'Semua File'),
+        ],
+      );
+      if (selected == null) return;
+
+      // Validasi file backup sebelum konfirmasi & menimpa data saat ini
+      await widget.controller.database.validateBackupFile(selected.path);
+      if (!mounted) return;
+
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Restore database?'),
+          content: Text(
+            'File backup "${selected.name}" valid.\n\n'
+            'Seluruh data menu, transaksi, dan pengaturan saat ini akan '
+            'diganti dengan isi file backup tersebut.\n\n'
+            'Disarankan untuk melakukan Backup terlebih dahulu.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Batal'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Restore Sekarang'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+
+      await widget.controller.database.restoreDatabaseFromFile(selected.path);
+      await widget.controller.reloadAfterRestore();
+      widget.onRestored();
+
+      if (mounted) {
+        setState(() {
+          _statusMessage =
+              'Database berhasil dipulihkan dari "${selected.name}".';
+          _isError = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Database berhasil dipulihkan!'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _statusMessage = 'Gagal memulihkan database: $e';
+          _isError = true;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Gagal restore: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dbPath = widget.controller.database.dbPath;
+    final isDesktop =
+        Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Backup & Restore Database')),
+      body: ResponsiveCenter(
+        maxWidth: 720,
+        child: ListView(
+          padding: const EdgeInsets.all(14),
+          children: [
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(Icons.save_alt, color: brown),
+                        SizedBox(width: 8),
+                        Text(
+                          'Backup Database',
+                          style: TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Simpan salinan lengkap data menu, foto produk, seluruh '
+                      'riwayat transaksi, dan pengaturan struk ke dalam 1 file (.db).',
+                    ),
+                    if (isDesktop && dbPath.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF5ECE4),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: SelectableText(
+                          'Lokasi aktif:\n$dbPath',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: brown,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 14),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: _busy ? null : _backup,
+                        icon: _busy
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(Icons.backup_outlined),
+                        label: Text(
+                          isDesktop
+                              ? 'Simpan Backup (.db)'
+                              : 'Buat & Bagikan Backup (.db)',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(Icons.restore, color: brown),
+                        SizedBox(width: 8),
+                        Text(
+                          'Restore Database',
+                          style: TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Pulihkan data dari file backup (.db) sebelumnya. '
+                      'File akan divalidasi otomatis sebelum mengganti data saat ini.',
+                    ),
+                    const SizedBox(height: 14),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: _busy ? null : _restore,
+                        icon: const Icon(Icons.folder_open_outlined),
+                        label: const Text('Pilih File Backup (.db)'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_statusMessage != null) ...[
+              const SizedBox(height: 10),
+              Card(
+                color: _isError
+                    ? Colors.red.shade50
+                    : Colors.green.shade50,
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        _isError ? Icons.error_outline : Icons.check_circle,
+                        color: _isError ? Colors.red : Colors.green.shade800,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: SelectableText(
+                          _statusMessage!,
+                          style: TextStyle(
+                            color: _isError
+                                ? Colors.red.shade900
+                                : Colors.green.shade900,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }

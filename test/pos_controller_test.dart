@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -132,5 +133,117 @@ void main() {
     expect(rows[0]['product_category'], 'Kopi');
     expect(rows[1]['product_name'], 'Croissant');
     expect(rows[1]['product_category'], 'Makanan');
+  });
+
+  test('WITA business day reset rules for Mon-Fri 00:00 and Sat-Sun 01:00', () async {
+    // Mon 2026-12-21 00:00 WITA = Sun 2026-12-20 16:00 UTC
+    final monMidnight = DateTime.utc(2026, 12, 20, 16, 0);
+    expect(
+      AppDatabase.businessDayStartWita(monMidnight),
+      DateTime.utc(2026, 12, 21, 0, 0),
+    );
+
+    // Fri 2026-12-25 23:59 WITA = Fri 2026-12-25 15:59 UTC
+    final friLate = DateTime.utc(2026, 12, 25, 15, 59);
+    expect(
+      AppDatabase.businessDayStartWita(friLate),
+      DateTime.utc(2026, 12, 25, 0, 0),
+    );
+
+    // Sat 2026-12-26 00:30 WITA = Fri 2026-12-25 16:30 UTC (masih ikut hari Jumat sebelum 01:00)
+    final satBeforeReset = DateTime.utc(2026, 12, 25, 16, 30);
+    expect(
+      AppDatabase.businessDayStartWita(satBeforeReset),
+      DateTime.utc(2026, 12, 25, 0, 0),
+    );
+
+    // Sat 2026-12-26 01:00 WITA = Fri 2026-12-25 17:00 UTC (reset Sabtu!)
+    final satAtReset = DateTime.utc(2026, 12, 25, 17, 0);
+    expect(
+      AppDatabase.businessDayStartWita(satAtReset),
+      DateTime.utc(2026, 12, 26, 1, 0),
+    );
+
+    // Sun 2026-12-27 00:45 WITA = Sat 2026-12-26 16:45 UTC (masih ikut hari Sabtu sebelum 01:00)
+    final sunBeforeReset = DateTime.utc(2026, 12, 26, 16, 45);
+    expect(
+      AppDatabase.businessDayStartWita(sunBeforeReset),
+      DateTime.utc(2026, 12, 26, 1, 0),
+    );
+
+    // Sun 2026-12-27 01:00 WITA = Sat 2026-12-26 17:00 UTC (reset Minggu!)
+    final sunAtReset = DateTime.utc(2026, 12, 26, 17, 0);
+    expect(
+      AppDatabase.businessDayStartWita(sunAtReset),
+      DateTime.utc(2026, 12, 27, 1, 0),
+    );
+
+    // Mon 2026-12-28 00:00 WITA = Sun 2026-12-27 16:00 UTC (reset Senin 00:00!)
+    final nextMon = DateTime.utc(2026, 12, 27, 16, 0);
+    expect(
+      AppDatabase.businessDayStartWita(nextMon),
+      DateTime.utc(2026, 12, 28, 0, 0),
+    );
+
+    // Verify DB queries respect reset boundary while keeping export history intact
+    final database = AppDatabase();
+    await database.initialize(inMemory: true);
+    addTearDown(database.close);
+    await database.addProduct(Product('Americano', 20000, 'Kopi'));
+    final p = (await database.products()).single;
+
+    // Sale on Sat 2026-12-26 00:30 WITA (stored as UTC -> 2026-12-25T16:30:00.000Z)
+    await database.saveSale(
+      transactionNumber: 'TRX-OLD',
+      customerName: 'Tamu Jumat Malam',
+      paymentMethod: 'Tunai',
+      createdAt: satBeforeReset,
+      items: [CartItem(p)],
+      dailyNumber: 1,
+    );
+
+    // Before Sat 01:00 WITA: still visible, next daily number is 2
+    expect((await database.recentSales(now: satBeforeReset)).length, 1);
+    expect(await database.nextDailyNumber(now: satBeforeReset), 2);
+    expect((await database.todaySummary(now: satBeforeReset))['revenue'], 20000);
+
+    // At Sat 01:00 WITA: reset! History empty, next daily number back to 1
+    expect(await database.recentSales(now: satAtReset), isEmpty);
+    expect(await database.nextDailyNumber(now: satAtReset), 1);
+    expect((await database.todaySummary(now: satAtReset))['revenue'], 0);
+
+    // Export still contains the old sale!
+    final exported = await database.salesForExport(
+      from: DateTime(2026, 12, 25),
+      to: DateTime(2026, 12, 26),
+    );
+    expect(exported.length, 1);
+    expect(exported.single['transaction_number'], 'TRX-OLD');
+  });
+
+  test('validateBackupFile rejects invalid files cleanly', () async {
+    final database = AppDatabase();
+    await database.initialize(inMemory: true);
+    addTearDown(database.close);
+
+    final tempDir = await Directory.systemTemp.createTemp('kasir_kopi_bak_test_');
+    addTearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final invalidFile = File('${tempDir.path}/bukan_db.db');
+    await invalidFile.writeAsString('ini bukan file sqlite');
+    await expectLater(
+      database.validateBackupFile(invalidFile.path),
+      throwsA(isA<FormatException>()),
+    );
+
+    final missingFile = File('${tempDir.path}/tidak_ada.db');
+    await expectLater(
+      database.validateBackupFile(missingFile.path),
+      throwsA(isA<FileSystemException>()),
+    );
   });
 }

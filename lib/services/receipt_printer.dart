@@ -26,11 +26,14 @@ class ReceiptPrinter {
     String orderType = 'Dine In',
     ReceiptSettings? settings,
   }) async {
+    final isAndroid = defaultTargetPlatform == TargetPlatform.android;
     final s = settings ?? ReceiptSettings.current;
     var selected = PrinterManager.instance.selectedPrinter;
     if (selected == null) {
       try {
-        final printers = await Printing.listPrinters();
+        final printers = isAndroid
+            ? await PrinterManager.instance.discover()
+            : await Printing.listPrinters();
         final defaultPrinter = _selectBestPrinter(printers);
         if (defaultPrinter != null) {
           selected = defaultPrinter;
@@ -57,12 +60,14 @@ class ReceiptPrinter {
     );
 
     final rawWindows = defaultTargetPlatform == TargetPlatform.windows;
-    final rawBluetooth =
-        defaultTargetPlatform == TargetPlatform.android &&
-        selected?.url.startsWith('bt://') == true;
-    if (selected != null && (rawWindows || rawBluetooth)) {
+    final rawBluetooth = isAndroid && selected?.url.startsWith('bt://') == true;
+    final rawUsb = isAndroid && selected?.url.startsWith('usb://') == true;
+    final rawAndroid = rawBluetooth || rawUsb;
+    if (selected != null && (rawWindows || rawAndroid)) {
       final printerName = rawBluetooth
           ? selected.url.replaceFirst('bt://', '')
+          : rawUsb
+          ? selected.url
           : selected.name;
       try {
         final pdfBytes = await buildPdf(
@@ -93,7 +98,8 @@ class ReceiptPrinter {
               ),
             );
           }
-          rawData.add(const [0x1b, 0x64, 3]); // feed 3 lines
+          // Android membutuhkan feed lebih panjang agar baris footer melewati gerigi sobek
+          rawData.add(rawAndroid ? const [0x1b, 0x64, 6] : const [0x1b, 0x64, 3]);
           rawData.add(const [0x1d, 0x56, 1]); // cut
           await PrinterManager.instance.rawPrint(
             printerName: printerName,

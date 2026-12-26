@@ -12,16 +12,20 @@ import '../models/accounting.dart';
 import '../models/product.dart';
 
 class AppDatabase {
-  late final Database db;
+  late Database db;
+  late DatabaseFactory _factory;
+  String dbPath = '';
+  bool _inMemory = false;
 
   Future<void> initialize({bool inMemory = false}) async {
+    _inMemory = inMemory;
     final desktop =
         inMemory ||
         (!kIsWeb &&
             (defaultTargetPlatform == TargetPlatform.windows ||
                 defaultTargetPlatform == TargetPlatform.linux));
     if (desktop) sqfliteFfiInit();
-    final factory = inMemory
+    _factory = inMemory
         ? databaseFactoryFfiNoIsolate
         : desktop
         ? databaseFactoryFfi
@@ -34,24 +38,31 @@ class AppDatabase {
           final supportDir = await getApplicationSupportDirectory();
           dbDirectory = supportDir.path;
           await Directory(dbDirectory).create(recursive: true);
-          final oldPath = p.join(await factory.getDatabasesPath(), 'kopi_kita.db');
+          final oldPath = p.join(
+            await _factory.getDatabasesPath(),
+            'kopi_kita.db',
+          );
           final newPath = p.join(dbDirectory, 'kopi_kita.db');
           if (File(oldPath).existsSync() && !File(newPath).existsSync()) {
             await File(oldPath).copy(newPath);
           }
         } catch (_) {
-          dbDirectory = await factory.getDatabasesPath();
+          dbDirectory = await _factory.getDatabasesPath();
         }
       } else {
-        dbDirectory = await factory.getDatabasesPath();
+        dbDirectory = await _factory.getDatabasesPath();
       }
     }
 
-    final path = inMemory
+    dbPath = inMemory
         ? inMemoryDatabasePath
         : p.join(dbDirectory, 'kopi_kita.db');
-    db = await factory.openDatabase(
-      path,
+    await _open();
+  }
+
+  Future<void> _open() async {
+    db = await _factory.openDatabase(
+      dbPath,
       options: OpenDatabaseOptions(
         version: 12,
         onCreate: _create,
@@ -276,20 +287,51 @@ class AppDatabase {
 
   // ── Sales ─────────────────────────────────────────────────────────────────
 
-  /// Hitung nomor urut order untuk hari ini berdasarkan waktu WITA (UTC+8).
-  /// Reset setiap pergantian hari tengah malam WITA.
-  Future<int> nextDailyNumber() async {
-    // Waktu WITA = UTC+8
-    final nowUtc = DateTime.now().toUtc();
+  /// Awal hari operasional aktif dalam waktu WITA (UTC+8), direpresentasikan
+  /// sebagai nilai kalender (wall-clock) WITA pada objek DateTime UTC.
+  /// - Senin–Jumat: reset pukul 00:00 WITA
+  /// - Sabtu–Minggu: reset pukul 01:00 WITA
+  static DateTime businessDayStartWita([DateTime? now]) {
+    final nowUtc = (now ?? DateTime.now()).toUtc();
     final nowWita = nowUtc.add(const Duration(hours: 8));
-    final todayWita = DateTime.utc(nowWita.year, nowWita.month, nowWita.day);
-    // Ubah balik ke UTC untuk disimpan di DB (yang pakai UTC)
-    final startUtc = todayWita.subtract(const Duration(hours: 8));
-    final rows = await db.rawQuery(
-      'SELECT COUNT(*) cnt FROM sales WHERE created_at >= ?',
-      [startUtc.toIso8601String()],
-    );
-    return (rows.first['cnt'] as int) + 1;
+    final isWeekend =
+        nowWita.weekday == DateTime.saturday ||
+        nowWita.weekday == DateTime.sunday;
+    final resetHour = isWeekend ? 1 : 0;
+
+    if (nowWita.hour < resetHour) {
+      final prevDay = DateTime.utc(nowWita.year, nowWita.month, nowWita.day - 1);
+      final prevIsWeekend =
+          prevDay.weekday == DateTime.saturday ||
+          prevDay.weekday == DateTime.sunday;
+      final prevResetHour = prevIsWeekend ? 1 : 0;
+      return DateTime.utc(
+        prevDay.year,
+        prevDay.month,
+        prevDay.day,
+        prevResetHour,
+      );
+    }
+
+    return DateTime.utc(nowWita.year, nowWita.month, nowWita.day, resetHour);
+  }
+
+  /// Awal hari operasional aktif dalam instant UTC sesungguhnya.
+  static DateTime businessDayStartUtc([DateTime? now]) =>
+      businessDayStartWita(now).subtract(const Duration(hours: 8));
+
+  /// Hitung nomor urut order untuk hari operasional ini berdasarkan waktu WITA (UTC+8).
+  /// - Senin–Jumat: reset pukul 00:00 WITA
+  /// - Sabtu–Minggu: reset pukul 01:00 WITA
+  Future<int> nextDailyNumber({DateTime? now}) async {
+    final rows = await recentSales(now: now);
+    if (rows.isEmpty) return 1;
+    var maxNum = 0;
+    for (final row in rows) {
+      final numVal = (row['daily_number'] as int?) ?? 0;
+      if (numVal > maxNum) maxNum = numVal;
+    }
+    return (maxNum > rows.length ? maxNum : rows.length) + 1;
   }
 
   Future<int> saveSale({
@@ -329,8 +371,39 @@ class AppDatabase {
     });
   }
 
-  Future<List<Map<String, Object?>>> recentSales() =>
-      db.query('sales', orderBy: 'created_at DESC', limit: 100);
+  /// Ambil transaksi untuk hari operasional saat ini (WITA).
+  /// Reset otomatis pukul 00:00 WITA (Sen–Jum) dan 01:00 WITA (Sab–Min).
+  Future<List<Map<String, Object?>>> recentSales({DateTime? now}) async {
+    final startUtc = businessDayStartUtc(now);
+    // Ambil kandidat 1 hari lebih awal agar aman dari perbedaan zona waktu string ISO SQLite
+    final candidateLocal = startUtc
+        .toLocal()
+        .subtract(const Duration(days: 1))
+        .toIso8601String();
+    final candidateUtc = startUtc
+        .subtract(const Duration(days: 1))
+        .toIso8601String();
+    final minStr = candidateLocal.compareTo(candidateUtc) < 0
+        ? candidateLocal
+        : candidateUtc;
+    final rows = await db.query(
+      'sales',
+      where: 'created_at >= ?',
+      whereArgs: [minStr],
+      orderBy: 'created_at DESC',
+      limit: 500,
+    );
+    final filtered = rows.where((row) {
+      final createdAt = DateTime.parse(row['created_at'] as String).toUtc();
+      return !createdAt.isBefore(startUtc);
+    }).toList();
+    filtered.sort((a, b) {
+      final dtA = DateTime.parse(a['created_at'] as String).toUtc();
+      final dtB = DateTime.parse(b['created_at'] as String).toUtc();
+      return dtB.compareTo(dtA);
+    });
+    return filtered;
+  }
 
   Future<void> updateSaleStatus(int id, int status) =>
       db.update('sales', {'status': status}, where: 'id = ?', whereArgs: [id]);
@@ -344,14 +417,13 @@ class AppDatabase {
 
   // ── Dashboard summary ─────────────────────────────────────────────────────
 
-  Future<Map<String, Object?>> todaySummary() async {
-    final day = DateTime.now();
-    final start = DateTime(day.year, day.month, day.day).toIso8601String();
-    final rows = await db.rawQuery(
-      'SELECT COALESCE(SUM(total), 0) revenue, COUNT(*) transactions FROM sales WHERE created_at >= ?',
-      [start],
-    );
-    return rows.first;
+  Future<Map<String, Object?>> todaySummary({DateTime? now}) async {
+    final rows = await recentSales(now: now);
+    var revenue = 0;
+    for (final row in rows) {
+      revenue += (row['total'] as num?)?.round() ?? 0;
+    }
+    return {'revenue': revenue, 'transactions': rows.length};
   }
 
   Future<Map<String, Object?>> summaryForRange(
@@ -366,6 +438,8 @@ class AppDatabase {
       23,
       59,
       59,
+      999,
+      999,
     ).toIso8601String();
     final rows = await db.rawQuery(
       'SELECT COALESCE(SUM(total), 0) revenue, COUNT(*) transactions FROM sales WHERE created_at >= ? AND created_at <= ?',
@@ -443,6 +517,8 @@ class AppDatabase {
       23,
       59,
       59,
+      999,
+      999,
     ).toIso8601String();
     return db.rawQuery(
       '''
@@ -495,6 +571,120 @@ class AppDatabase {
     {'key': key, 'value': value},
     conflictAlgorithm: sqflite.ConflictAlgorithm.replace,
   );
+
+  // ── Backup & Restore ──────────────────────────────────────────────────────
+
+  /// Membuat snapshot file SQLite yang konsisten untuk di-backup.
+  Future<Uint8List> exportDatabaseBytes() async {
+    if (_inMemory) {
+      throw StateError('Backup tidak tersedia untuk database sementara.');
+    }
+    try {
+      await db.execute('PRAGMA wal_checkpoint(FULL)');
+    } catch (_) {}
+
+    final tempDir = await getTemporaryDirectory();
+    final snapshotPath = p.join(
+      tempDir.path,
+      'kopi_kita_snapshot_${DateTime.now().microsecondsSinceEpoch}.db',
+    );
+    try {
+      final escaped = snapshotPath.replaceAll("'", "''");
+      await db.execute("VACUUM INTO '$escaped'");
+      final bytes = await File(snapshotPath).readAsBytes();
+      if (bytes.isNotEmpty) return bytes;
+    } catch (_) {
+      // Fallback: salin langsung dari file utama jika VACUUM INTO tidak didukung
+    } finally {
+      final f = File(snapshotPath);
+      if (f.existsSync()) {
+        try {
+          await f.delete();
+        } catch (_) {}
+      }
+    }
+    return File(dbPath).readAsBytes();
+  }
+
+  /// Memvalidasi apakah [sourcePath] adalah file backup SQLite Kopi Kita yang valid.
+  Future<void> validateBackupFile(String sourcePath) async {
+    final file = File(sourcePath);
+    if (!await file.exists()) {
+      throw const FileSystemException('File backup tidak ditemukan.');
+    }
+    final length = await file.length();
+    if (length < 16) {
+      throw const FormatException('File backup kosong atau rusak.');
+    }
+    final raf = await file.open();
+    final header = await raf.read(16);
+    await raf.close();
+    final headerStr = String.fromCharCodes(header);
+    if (headerStr != 'SQLite format 3\u0000') {
+      throw const FormatException(
+        'File yang dipilih bukan file database SQLite (.db) yang valid.',
+      );
+    }
+
+    final testDb = await _factory.openDatabase(
+      sourcePath,
+      options: OpenDatabaseOptions(readOnly: true),
+    );
+    try {
+      final tables = await testDb.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table'",
+      );
+      final names = tables.map((r) => r['name'] as String).toSet();
+      const requiredTables = {'products', 'sales', 'sale_items', 'settings'};
+      final missing = requiredTables.difference(names);
+      if (missing.isNotEmpty) {
+        throw FormatException(
+          'File backup tidak sesuai format aplikasi (tabel hilang: ${missing.join(', ')}).',
+        );
+      }
+    } finally {
+      await testDb.close();
+    }
+  }
+
+  /// Memulihkan database dari file backup [sourcePath].
+  Future<void> restoreDatabaseFromFile(String sourcePath) async {
+    if (_inMemory) {
+      throw StateError('Restore tidak tersedia untuk database sementara.');
+    }
+    await validateBackupFile(sourcePath);
+
+    final backupFile = File('$dbPath.bak');
+    final mainFile = File(dbPath);
+    final hasOld = await mainFile.exists();
+    if (hasOld) {
+      await mainFile.copy(backupFile.path);
+    }
+
+    await db.close();
+    try {
+      for (final suffix in ['-wal', '-shm']) {
+        final sideFile = File('$dbPath$suffix');
+        if (await sideFile.exists()) {
+          await sideFile.delete();
+        }
+      }
+      await File(sourcePath).copy(dbPath);
+      await _open();
+    } catch (e) {
+      if (hasOld && await backupFile.exists()) {
+        await backupFile.copy(dbPath);
+      }
+      await _open();
+      rethrow;
+    } finally {
+      if (await backupFile.exists()) {
+        try {
+          await backupFile.delete();
+        } catch (_) {}
+      }
+    }
+  }
 
   // ── Reset ─────────────────────────────────────────────────────────────────
 
